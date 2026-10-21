@@ -5,9 +5,27 @@ declare(strict_types=1);
 namespace Prometheus\Storage\RedisClients;
 
 use Prometheus\Exception\StorageException;
+use Prometheus\Storage\RedisSentinel;
 
 class PHPRedis implements RedisClient
 {
+    // The following array contains all exception message parts which are interpreted as a connection loss or
+    // another unavailability of Redis.
+    private const ERROR_MESSAGES_INDICATING_UNAVAILABILITY = [
+        'connection closed',
+        'connection refused',
+        'connection lost',
+        'failed while reconnecting',
+        'is loading the dataset in memory',
+        'php_network_getaddresses',
+        'read error on connection',
+        'socket',
+        'went away',
+        'loading',
+        'readonly',
+        "can't write against a read only replica",
+    ];
+
     /**
      * @var \Redis
      */
@@ -19,6 +37,11 @@ class PHPRedis implements RedisClient
     private $options = [];
 
     /**
+     * @var RedisSentinel|null
+     */
+    private $sentinel = null;
+
+    /**
      * @var bool
      */
     private $connectionInitialized = false;
@@ -26,20 +49,39 @@ class PHPRedis implements RedisClient
     /**
      * @param  mixed[]  $options
      */
-    public function __construct(\Redis $redis, array $options)
+    public function __construct(\Redis $redis, array $options, ?RedisSentinel $sentinel = null)
     {
         $this->redis = $redis;
         $this->options = $options;
+        $this->sentinel = $sentinel;
     }
 
     /**
      * @param  mixed[]  $options
      */
-    public static function create(array $options): self
+    public static function create(array $options, ?RedisSentinel $sentinel = null): self
     {
         $redis = new \Redis();
 
-        return new self($redis, $options);
+        return new self($redis, $options, $sentinel);
+    }
+
+    /**
+     * Sentinels  discoverMaster
+     * @return void
+     */
+    public function updateSentinelPrimary(): void
+    {
+        if ($this->sentinel === null) {
+            return;
+        }
+
+        $master = $this->sentinel->getMaster();
+
+        if (is_array($master)) {
+            $this->options['host'] = $master['ip'];
+            $this->options['port'] = $master['port'];
+        }
     }
 
     /**
@@ -117,7 +159,12 @@ class PHPRedis implements RedisClient
             return;
         }
 
-        $this->connectToServer();
+        if ($this->sentinel !== null) {
+            $this->connectThroughSentinel();
+        } else {
+            $this->connectToServer();
+        }
+
         $authParams = [];
 
         if (isset($this->options['user']) && $this->options['user'] !== '') {
@@ -139,6 +186,53 @@ class PHPRedis implements RedisClient
         $this->redis->setOption(\Redis::OPT_READ_TIMEOUT, $this->options['read_timeout']);
 
         $this->connectionInitialized = true;
+    }
+
+    /**
+     * Asks Sentinel for the current primary and connects to it. Retries up to `sentinel.reconnect` times
+     * (indefinitely if -1) while the error indicates that Redis is unavailable or readonly, which may happen
+     * during a Sentinel failover; any other error, or running out of retries, is thrown.
+     *
+     * @throws StorageException
+     */
+    private function connectThroughSentinel(): void
+    {
+        $reconnect = (int) ($this->options['sentinel']['reconnect'] ?? 0);
+        $retries = 0;
+        while (true) {
+            try {
+                $this->updateSentinelPrimary();
+                $this->connectToServer();
+
+                return;
+            } catch (StorageException $e) {
+                $cause = $e->getPrevious();
+                $retryable = $cause instanceof \RedisException && $this->isRedisUnavailableOrReadonly($cause);
+                if (! $retryable || ($reconnect >= 0 && $retries >= $reconnect)) {
+                    throw $e;
+                }
+            }
+            $retries++;
+        }
+    }
+
+    /**
+     * Inspects the given exception and tells whether the reported error indicates that the server
+     * went away or is in readonly mode, which may happen in case of a Redis Sentinel failover.
+     */
+    private function isRedisUnavailableOrReadonly(\RedisException $exception): bool
+    {
+        // We convert the exception message to lower-case in order to perform case-insensitive comparison.
+        $exceptionMessage = strtolower($exception->getMessage());
+
+        // Because we also match only partial exception messages, we cannot use in_array() at this point.
+        foreach (self::ERROR_MESSAGES_INDICATING_UNAVAILABILITY as $errorMessage) {
+            if (str_contains($exceptionMessage, $errorMessage)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
