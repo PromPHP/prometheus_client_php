@@ -62,6 +62,35 @@ $counterB = $registry->getCounter('test', 'some_counter')
 $counterB->incBy(2, ['red']);
 ```
 
+### Batching Redis updates
+
+The PHPRedis-backed `Storage\Redis` adapter can pipeline counter, gauge and histogram
+updates in a callback:
+
+```php
+$storage = new \Prometheus\Storage\Redis(['host' => '127.0.0.1']);
+$registry = new \Prometheus\CollectorRegistry($storage);
+$counter = $registry->getOrRegisterCounter('app', 'requests_total', 'Requests');
+$histogram = $registry->getOrRegisterHistogram('app', 'duration_seconds', 'Duration');
+
+$storage->batch(function () use ($counter, $histogram): void {
+    $counter->inc();
+    $histogram->observe(0.025);
+}); // Queued updates are sent here, in order.
+```
+
+Use a connection exclusively owned by the adapter. Do not share it with other code
+or coroutines during the callback. Nested batches, collection, storage wiping and
+summary observations are rejected inside a batch; existing transactions or pipelines
+are also rejected. Outside the callback, updates retain their immediate behavior.
+
+Batching reduces network waits, but still executes one Lua script per update and is
+not a transaction. If the callback throws before execution, queued updates are
+discarded. If execution fails, some updates may already have been applied: do not
+automatically retry the batch, since increments could be counted twice. No timer,
+shutdown hook or cross-worker buffer is installed. Keep callbacks bounded to limit
+the memory used by queued commands.
+
 Expose the metrics:
 
 ```php
