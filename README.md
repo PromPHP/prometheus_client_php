@@ -62,6 +62,38 @@ $counterB = $registry->getCounter('test', 'some_counter')
 $counterB->incBy(2, ['red']);
 ```
 
+### Aggregated histogram storage
+
+Applications that buffer observations across requests can flush a histogram series
+with one Redis command using `AbstractRedis::updateHistogramAggregated()`. This is
+available to the PHPRedis and Predis adapters and custom `AbstractRedis` subclasses.
+It uses the same fields as `observe()`, so immediate and aggregated writes can be mixed.
+
+```php
+$storage->updateHistogramAggregated(
+    [
+        'name' => 'app_duration_seconds',
+        'help' => 'Request duration',
+        'type' => 'histogram',
+        'labelNames' => ['route'],
+        'buckets' => [0.1, 1],
+    ],
+    ['/search'],
+    1.55, // Sum of observations: 0.05, 0.5, 1.0.
+    [[0.1, 1], [1, 2]], // Non-cumulative counts for the smallest fitting bucket.
+);
+```
+
+Use `'+Inf'` for observations above the largest bucket. The metadata, labels, sum
+and bucket counts must describe the same series and observations. Empty batches
+do not create a metric. Floating-point sums may differ slightly from individual
+writes due to aggregation order.
+
+Counters already support aggregated deltas through `incBy()`. The application owns
+buffer limits, flush timing and shutdown handling; this method installs no timer
+and does not buffer gauge or summary operations. Do not automatically retry a flush
+after an uncertain connection failure, since applied increments may be counted twice.
+
 Expose the metrics:
 
 ```php
