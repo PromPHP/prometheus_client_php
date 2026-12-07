@@ -288,6 +288,56 @@ LUA
     }
 
     /**
+     * Store buffered histogram observations with one Redis command per series.
+     * Bucket counts are non-cumulative: each observation belongs to its smallest
+     * fitting bucket, or '+Inf'. The metadata and field encoding are identical
+     * to updateHistogram so immediate and aggregated writes can be mixed.
+     *
+     * @param mixed[] $meta
+     * @param mixed[] $labelValues
+     * @param array<array{0: int|float|string, 1: int}> $bucketCountPairs
+     */
+    public function updateHistogramAggregated(array $meta, array $labelValues, float $sum, array $bucketCountPairs): void
+    {
+        if ($bucketCountPairs === []) {
+            return;
+        }
+
+        $this->redis->ensureOpenConnection();
+
+        $args = [
+            json_encode(['b' => 'sum', 'labelValues' => $labelValues]),
+            $sum,
+            json_encode($meta),
+            count($bucketCountPairs),
+        ];
+
+        foreach ($bucketCountPairs as [$bucket, $count]) {
+            $args[] = json_encode(['b' => $bucket, 'labelValues' => $labelValues]);
+            $args[] = $count;
+        }
+
+        $this->redis->eval(
+            <<<'LUA'
+redis.call('hIncrByFloat', KEYS[1], ARGV[1], ARGV[2])
+local pairs = tonumber(ARGV[4])
+for i = 0, pairs - 1 do
+    redis.call('hIncrBy', KEYS[1], ARGV[5 + i * 2], tonumber(ARGV[6 + i * 2]))
+end
+redis.call('hSet', KEYS[1], '__meta', ARGV[3])
+redis.call('sAdd', KEYS[2], KEYS[1])
+LUA
+            ,
+            [
+                $this->toMetricKey($meta),
+                self::$prefix . Histogram::TYPE . self::PROMETHEUS_METRIC_KEYS_SUFFIX,
+                ...$args,
+            ],
+            2
+        );
+    }
+
+    /**
      * @return mixed[]
      */
     protected function collectHistograms(): array

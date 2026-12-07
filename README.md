@@ -62,34 +62,37 @@ $counterB = $registry->getCounter('test', 'some_counter')
 $counterB->incBy(2, ['red']);
 ```
 
-### Batching Redis updates
+### Aggregated histogram storage
 
-The PHPRedis-backed `Storage\Redis` adapter can pipeline counter, gauge and histogram
-updates in a callback:
+Applications that buffer observations across requests can flush a histogram series
+with one Redis command using `AbstractRedis::updateHistogramAggregated()`. This is
+available to the PHPRedis and Predis adapters and custom `AbstractRedis` subclasses.
+It uses the same fields as `observe()`, so immediate and aggregated writes can be mixed.
 
 ```php
-$storage = new \Prometheus\Storage\Redis(['host' => '127.0.0.1']);
-$registry = new \Prometheus\CollectorRegistry($storage);
-$counter = $registry->getOrRegisterCounter('app', 'requests_total', 'Requests');
-$histogram = $registry->getOrRegisterHistogram('app', 'duration_seconds', 'Duration');
-
-$storage->batch(function () use ($counter, $histogram): void {
-    $counter->inc();
-    $histogram->observe(0.025);
-}); // Queued updates are sent here, in order.
+$storage->updateHistogramAggregated(
+    [
+        'name' => 'app_duration_seconds',
+        'help' => 'Request duration',
+        'type' => 'histogram',
+        'labelNames' => ['route'],
+        'buckets' => [0.1, 1],
+    ],
+    ['/search'],
+    1.55, // Sum of observations: 0.05, 0.5, 1.0.
+    [[0.1, 1], [1, 2]], // Non-cumulative counts for the smallest fitting bucket.
+);
 ```
 
-Use a connection exclusively owned by the adapter. Do not share it with other code
-or coroutines during the callback. Nested batches, collection, storage wiping and
-summary observations are rejected inside a batch; existing transactions or pipelines
-are also rejected. Outside the callback, updates retain their immediate behavior.
+Use `'+Inf'` for observations above the largest bucket. The metadata, labels, sum
+and bucket counts must describe the same series and observations. Empty batches
+do not create a metric. Floating-point sums may differ slightly from individual
+writes due to aggregation order.
 
-Batching reduces network waits, but still executes one Lua script per update and is
-not a transaction. If the callback throws before execution, queued updates are
-discarded. If execution fails, some updates may already have been applied: do not
-automatically retry the batch, since increments could be counted twice. No timer,
-shutdown hook or cross-worker buffer is installed. Keep callbacks bounded to limit
-the memory used by queued commands.
+Counters already support aggregated deltas through `incBy()`. The application owns
+buffer limits, flush timing and shutdown handling; this method installs no timer
+and does not buffer gauge or summary operations. Do not automatically retry a flush
+after an uncertain connection failure, since applied increments may be counted twice.
 
 Expose the metrics:
 

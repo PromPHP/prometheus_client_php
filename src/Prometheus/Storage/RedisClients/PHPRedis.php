@@ -66,40 +66,6 @@ class PHPRedis implements RedisClient
         $this->redis->eval($script, $args, $num_keys);
     }
 
-    public function pipeline(callable $callback): void
-    {
-        $this->ensureOpenConnection();
-
-        if ($this->redis->getMode() !== \Redis::ATOMIC) {
-            throw new \LogicException('Redis batching requires a connection outside a transaction or pipeline');
-        }
-
-        $this->redis->clearLastError();
-
-        if ($this->redis->multi(\Redis::PIPELINE) === false) {
-            throw new StorageException('Could not start Redis pipeline');
-        }
-
-        try {
-            $callback();
-
-            $results = $this->redis->exec();
-            $error = $this->redis->getLastError();
-
-            if ($results === false || (is_string($error) && $error !== '')) {
-                throw new StorageException(is_string($error) && $error !== '' ? $error : 'Could not execute Redis pipeline');
-            }
-        } catch (\Throwable $exception) {
-            try {
-                $this->redis->discard();
-            } catch (\Throwable $ignored) {
-                // The pipeline may already have executed or disconnected.
-            }
-
-            throw $exception;
-        }
-    }
-
     public function set(string $key, mixed $value, mixed $options = null): bool
     {
         return $this->redis->set($key, $value, $options);
